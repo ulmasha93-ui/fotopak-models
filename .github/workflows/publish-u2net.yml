@@ -1,0 +1,117 @@
+name: Build and publish FotoPak U2-Net
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install pinned CPU tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "torch==2.9.1+cpu" --extra-index-url https://download.pytorch.org/whl/cpu
+          python -m pip install "onnx==1.20.1"
+
+      - name: Fetch pinned source and checkpoint
+        run: |
+          git clone --quiet https://github.com/xuebinqin/U-2-Net.git upstream
+          git -C upstream checkout --quiet --detach ac7e1c817ecab7c7dff5ce6b1abba61cd213ff29
+          curl --fail --location --retry 3 --retry-delay 2 \
+            --output u2net.pth \
+            "https://huggingface.co/flashingtt/U-2-Net/resolve/d45e74c77fc69f19585e9abb729625a7310ab3d9/u2net.pth"
+
+      - name: Export and verify exact artifact
+        run: |
+          python - <<'PY'
+          import hashlib
+          import sys
+          from pathlib import Path
+
+          import onnx
+          import torch
+
+          expected_checkpoint_sha = "10025a17f49cd3208afc342b589890e402ee63123d6f2d289a4a0903695cce58"
+          expected_model_bytes = 176034387
+          expected_model_sha = "df71ca01800e961fcb796fa81ca013dd14ccc798fe93f5d932af5ff879f45ed1"
+
+          def sha256(path):
+              digest = hashlib.sha256()
+              with Path(path).open("rb") as stream:
+                  for block in iter(lambda: stream.read(1024 * 1024), b""):
+                      digest.update(block)
+              return digest.hexdigest()
+
+          checkpoint = Path("u2net.pth")
+          if sha256(checkpoint) != expected_checkpoint_sha:
+              raise SystemExit("Checkpoint SHA-256 mismatch; refusing to export.")
+
+          torch.set_num_threads(1)
+          sys.path.insert(0, str(Path("upstream").resolve()))
+          from u2net import U2NET
+
+          state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+          model = U2NET(3, 1)
+          model.load_state_dict(state, strict=True)
+          model.eval()
+
+          temp = Path("u2net.onnx.tmp")
+          torch.onnx.export(
+              model,
+              torch.zeros((1, 3, 320, 320), dtype=torch.float32),
+              str(temp),
+              export_params=True,
+              opset_version=12,
+              do_constant_folding=True,
+              input_names=["input"],
+              output_names=["d0", "d1", "d2", "d3", "d4", "d5", "d6"],
+              dynamic_axes=None,
+              dynamo=False,
+          )
+
+          graph = onnx.load(str(temp), load_external_data=False)
+          onnx.checker.check_model(graph)
+
+          actual_bytes = temp.stat().st_size
+          actual_sha = sha256(temp)
+          print(f"ONNX bytes: {actual_bytes}")
+          print(f"ONNX SHA-256: {actual_sha}")
+
+          if actual_bytes != expected_model_bytes or actual_sha != expected_model_sha:
+              temp.unlink(missing_ok=True)
+              raise SystemExit("ONNX differs from FotoPak's pinned artifact; no release will be created.")
+
+          temp.replace("u2net.onnx")
+          PY
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > release-notes.md <<'EOF'
+          FotoPak U²-Net model artifact.
+
+          File: u2net.onnx
+          Size: 176034387 bytes
+          SHA-256: df71ca01800e961fcb796fa81ca013dd14ccc798fe93f5d932af5ff879f45ed1
+
+          Upstream: xuebinqin/U-2-Net
+          Source commit: ac7e1c817ecab7c7dff5ce6b1abba61cd213ff29
+          Format: ONNX, opset 12
+          License/notice: Apache-2.0; see the model's upstream notices.
+          EOF
+
+          gh release create u2net-v1 u2net.onnx \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "U²-Net ONNX v1" \
+            --notes-file release-notes.md
