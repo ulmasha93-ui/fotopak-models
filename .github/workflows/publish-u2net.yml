@@ -57,7 +57,7 @@ jobs:
               raise SystemExit("Checkpoint SHA-256 mismatch; refusing to export.")
 
           torch.set_num_threads(1)
-          sys.path.insert(0, str(Path("upstream").resolve()))
+          sys.path.insert(0, str(Path("upstream/model").resolve()))
           from u2net import U2NET
 
           state = torch.load(checkpoint, map_location="cpu", weights_only=True)
